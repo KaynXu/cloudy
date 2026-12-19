@@ -316,11 +316,11 @@ func TestPrivateInboxSameMsTargetCoverage(t *testing.T) {
 		tt.Frame()
 		chat.history.ScrollToEnd()
 		tt.Frame()
+		// Wait for the worker to send A's Read before acknowledging it. Otherwise
+		// it can arrive during the checks for O or B below.
 		if chat.read.attempt != nil {
+			receivePrivateRequest(t, backend.reads)
 			a.privateReadAnswered(a.accountGen, user.ID, *chat.read.attempt, nil)
-		}
-		for len(backend.reads) > 0 {
-			<-backend.reads
 		}
 
 		// Baseline C@300 -> C@400 unread=1 queues History.
@@ -341,10 +341,9 @@ func TestPrivateInboxSameMsTargetCoverage(t *testing.T) {
 			t.Fatalf("older O@200 did not merge cleanly or unblocked Read early: msgs=%d blocked=%t", len(chat.messages), a.privateHasPendingTarget(user.ID))
 		}
 		tt.Frame()
-		select {
-		case <-backend.reads:
+		// busy is set in the frame, before the worker sends the request.
+		if chat.read.busy {
 			t.Fatal("O@200 unlocked whole-conversation Read before B@400 arrived")
-		default:
 		}
 
 		// Step 2: Next poll C@400 -> H adds self@300 (still no B@400). Must merge self@300 and keep Read blocked.
@@ -360,10 +359,8 @@ func TestPrivateInboxSameMsTargetCoverage(t *testing.T) {
 			t.Fatalf("self@300 did not merge or unblocked Read early: msgs=%d blocked=%t", len(chat.messages), a.privateHasPendingTarget(user.ID))
 		}
 		tt.Frame()
-		select {
-		case <-backend.reads:
+		if chat.read.busy {
 			t.Fatal("self@300 unlocked Read before peer B@400 arrived")
-		default:
 		}
 
 		// Step 3: Next poll C@400 -> H finally returns peer B@400 -> merges B and unlocks Read.
