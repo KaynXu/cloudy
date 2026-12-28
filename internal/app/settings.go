@@ -448,6 +448,7 @@ type settings struct {
 	// StartHidden opens the app to the tray, its window hidden, when it
 	// starts as the listener logs in.
 	StartHidden bool `json:"startHidden,omitempty"`
+	PlayOnStart bool `json:"playOnStart,omitempty"`
 	// CloseQuits quits the app as its window is closed, rather than hiding
 	// it to the tray with the music playing on.
 	CloseQuits bool `json:"closeQuits,omitempty"`

@@ -278,6 +278,8 @@ func (a *app) settingsSystemPage(k *settingsKit) {
 		})
 	})
 	k.group("启动", func() {
+		k.toggle("play-on-start", "启动时继续播放", &s.PlayOnStart, false, nil)
+
 
 		k.row("开机时启动", onSystem("登录", "后自动打开 Cloudy"), func() {
 
