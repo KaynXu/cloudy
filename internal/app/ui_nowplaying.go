@@ -1630,7 +1630,7 @@ func (a *app) timedLine(i int, l lyrics.Line, at func() sungAt, style func() lin
 				return ""
 			}, func(under string) {
 				if under != "" {
-					ui.Text(under).Style(s.FontSize(17), s.FontWeight(600), s.TextColor(white.Alpha(0.7)), s.TextAlign(aligned))
+					ui.Text(under).Style(s.FontSize(func() float32 { return 17 * a.lyricScale() }), s.FontWeight(600), s.TextColor(white.Alpha(0.7)), s.TextAlign(aligned))
 				}
 			})
 		})
