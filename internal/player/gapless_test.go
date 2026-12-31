@@ -141,6 +141,19 @@ func TestCrossfadeStopsAtEndOfOrder(t *testing.T) {
 	}
 }
 
+// Stopping after the last song in order leaves it selected, without wrapping.
+func TestStopAfterLastSongInOrder(t *testing.T) {
+	p, ch := gaplessPlayer(t)
+	p.SetMode(ModeOrder)
+	p.Next()
+	finishNavigation(t, p, ch)
+	p.StopAfterSong = true
+	p.ended()
+	if p.Playing() || p.Current().ID != "2" || p.StopAfterSong {
+		t.Fatal("stopping after the last song wrapped the queue")
+	}
+}
+
 // Leaving loop mode before the first song comes in cancels its transition.
 func TestCrossfadeLeavingLoopAtEnd(t *testing.T) {
 	p, ch := gaplessPlayer(t)
