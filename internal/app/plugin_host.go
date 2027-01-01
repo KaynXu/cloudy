@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,13 @@ import (
 )
 
 type pluginSecrets struct{ plugin.Secrets }
+
+// systemSecrets is the system's keyring (mygo.Secrets) as plugins take it.
+type systemSecrets struct{}
+
+func (systemSecrets) Get(key string) ([]byte, error) { return mygo.Secrets.Get(key) }
+func (systemSecrets) Set(key string, v []byte) error { return mygo.Secrets.Set(key, v) }
+func (systemSecrets) Delete(key string) error        { return mygo.Secrets.Delete(key) }
 
 func (s pluginSecrets) Get(key string) ([]byte, error) {
 	b, err := s.Secrets.Get(key)
@@ -154,8 +162,7 @@ func readLegacySession() ([]byte, error) {
 
 // Keep the original for preview rollback. A separate marker survives plugin logout.
 func claimSession(s plugin.Secrets, key string, legacy func() ([]byte, error)) error {
-	const marker = "cloudy-claimed-netease-v1"
-	if _, err := s.Get(marker); !errors.Is(err, plugin.ErrSecretNotFound) {
+	if _, err := s.Get(claimedMarker); !errors.Is(err, plugin.ErrSecretNotFound) {
 		return err
 	}
 	if _, err := s.Get(key); errors.Is(err, plugin.ErrSecretNotFound) {
@@ -171,8 +178,12 @@ func claimSession(s plugin.Secrets, key string, legacy func() ([]byte, error)) e
 	} else if err != nil {
 		return err
 	}
-	return s.Set(marker, []byte("1"))
+	return s.Set(claimedMarker, []byte("1"))
 }
+
+// claimedMarker is the secret that says the official plugin has taken 1.x's
+// login over.
+const claimedMarker = "cloudy-claimed-netease-v1"
 
 type pluginManager struct {
 	dir, data  string
@@ -182,15 +193,23 @@ type pluginManager struct {
 	pending    *plugin.Pending
 	busy       bool
 	autoUpdate bool
+	checked    time.Time // when they were last looked for updates
 	err        error
 	link       string
 	onEvent    func(string, string, json.RawMessage)
 	snapshot   atomic.Value
 	stop       chan struct{}
+	// writes are the settings waiting to be kept; writing says the first is
+	// with its plugin.
+	writes  []pluginWrite
+	writing bool
+	// mainSettled says the main source was settled with the plugins known;
+	// mainSwitching, that its account is being read, after a switch.
+	mainSettled, mainSwitching bool
 }
 
 func claimsNetEase(info music.Info, m plugin.Manifest) bool {
-	return info.ID == accountSource && info.Official && m.Cloudy.Claims == accountSource
+	return info.ID == music.NetEase && info.Official && m.Cloudy.Claims == music.NetEase
 }
 
 // claimAccount lets p take NetEase's route: only the official plugin may,
@@ -210,6 +229,7 @@ func claimAccount(h plugin.Host, p *plugin.Plugin) error {
 
 func (a *app) startPlugins() {
 	m := &a.plugins
+	a.sessionWaits = !a.restored
 	root, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
 		m.err = err
@@ -219,6 +239,7 @@ func (a *app) startPlugins() {
 	m.dir = filepath.Join(root, "plugins", "installed")
 	m.data = filepath.Join(root, "plugins", "data")
 	m.updates = make(map[string]*plugin.Release)
+	m.onEvent = a.pluginEvent
 
 	m.busy = true
 	for _, arg := range os.Args[1:] {
@@ -227,9 +248,9 @@ func (a *app) startPlugins() {
 
 	plugin.SetAppVersion(appVersion())
 	plugin.SetOpenURL(openURL)
-	plugin.SetWebSignIn(pluginWebSignIn)
+	plugin.SetWebSignIn(a.pluginWebSignIn)
 	m.host = plugin.Host{Sources: sources,
-		Secrets:     fileSecrets{pluginSecrets{mygo.Secrets}, filepath.Join(root, "plugins", "secrets"), sessionInFile()},
+		Secrets:     fileSecrets{pluginSecrets{systemSecrets{}}, filepath.Join(root, "plugins", "secrets"), sessionInFile()},
 		PlayerState: func() plugin.PlayerState { s, _ := m.snapshot.Load().(plugin.PlayerState); return s },
 		Emit: func(id, topic string, b json.RawMessage) {
 			a.post(func() {
@@ -247,15 +268,23 @@ func (a *app) startPlugins() {
 		plugin.SetOpenURL(func(string) error { return music.ErrUnsupported })
 	}
 	a.homeLoading = true
+	a.publishSourceStates() // for the worker, which loads them as they are
+	seen, offered := a.settings.NetEaseSeen, a.settings.NetEaseOffered
 	go func() {
+		seen, err := settleNetEase(m.dir, m.host.Secrets, seen, offered)
+		if err != nil {
+			log.Printf("plugin: the NetEase plugin Cloudy carries: %v", err)
+		}
 		installed, err := discoverPlugins(m.dir, m.data, m.host)
 		a.post(func() {
 			m.installed, m.err, m.busy = installed, err, false
+			if seen {
+				a.netEaseSeen()
+			}
 			// NetEase's route is the official plugin's alone; installed
 			// now, it takes over 1.x's login as it would at startup.
-			m.host.Register = func(p *plugin.Plugin) bool {
-				return p.Info().ID != accountSource || claimAccount(m.host, p) == nil
-			}
+			m.host.Register = a.registerPlugin
+			a.publishSourceStates()
 			a.offerNetEase()
 			a.refreshPluginPlayer()
 			a.bootAccount()
@@ -279,6 +308,16 @@ func (a *app) bootAccount() {
 	a.boot()
 }
 
+// registerPlugin says whether a plugin loaded after startup is a source:
+// one the listener has on, and NetEase's only as it takes the account.
+func (a *app) registerPlugin(p *plugin.Plugin) bool {
+	id := p.Info().ID
+	if sourceStateOf(id) != stateOn {
+		return false
+	}
+	return id != music.NetEase || claimAccount(a.plugins.host, p) == nil
+}
+
 func pluginActive(p *plugin.Plugin) bool {
 	src, _ := sources.Of(music.Ref{Source: p.Info().ID})
 	return src == p
@@ -289,10 +328,10 @@ func discoverPlugins(dir, data string, h plugin.Host) (map[string]*plugin.Plugin
 	installed := map[string]*plugin.Plugin{}
 	h.Register = func(p *plugin.Plugin) bool {
 		info := p.Info()
-		if installed[info.ID] != nil {
+		if installed[info.ID] != nil || sourceStateOf(info.ID) != stateOn {
 			return false
 		}
-		if info.ID == accountSource {
+		if info.ID == music.NetEase {
 			if err := claimAccount(h, p); err != nil {
 				if err != errReservedSource {
 					issue = err
@@ -312,8 +351,8 @@ func discoverPlugins(dir, data string, h plugin.Host) (map[string]*plugin.Plugin
 		installed[id] = p
 	}
 	// A broken installed plugin must not silently redirect account operations.
-	if installed[accountSource] == nil {
-		if _, err := os.Stat(filepath.Join(dir, accountSource)); err == nil {
+	if installed[music.NetEase] == nil {
+		if _, err := os.Stat(filepath.Join(dir, music.NetEase)); err == nil {
 			return installed, errors.New("网易云插件加载失败")
 		}
 	}

@@ -113,7 +113,8 @@ type Track struct {
 	// listener's own file. Cloudy's alone: a source's answer can't set it.
 	LocalPath string `json:"-"`
 
-	// Extra is the source's own, kept and given back to it as it was.
+	// Extra is the source's own, kept and given back to it as it was in the
+	// calls about the track (WithTracks).
 	Extra json.RawMessage `json:"extra,omitempty"`
 }
 
@@ -356,6 +357,7 @@ type CommentPage struct {
 
 // Stream is audio the app plays itself.
 type Stream struct {
+	MD5     string            `json:"md5,omitempty"`
 	URL     string            `json:"url"`
 	Type    string            `json:"type"` // mp3, flac, ogg, wav, m4a or aac
 	Quality string            `json:"quality,omitempty"`
@@ -401,6 +403,21 @@ func Lossless(level string) bool {
 type Quality struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
+	// Needs is the membership the level takes, or nil for none.
+	Needs *Needs `json:"needs,omitempty"`
+}
+
+// Needs is a membership something takes.
+type Needs struct {
+	// Label marks it, in a word, such as SVIP; Name is it in full, or none
+	// where that is Label.
+	Label string `json:"label"`
+	Name  string `json:"name,omitempty"`
+	// Color is what the mark is filled with, #rrggbb.
+	Color string `json:"color,omitempty"`
+	// Plans are the IDs of the listener's MemberPlans that will do. Without
+	// any the mark is all there is.
+	Plans []string `json:"plans,omitempty"`
 }
 
 // SizedImage is the URL to fetch the picture at u with to show it px
@@ -415,6 +432,33 @@ func SizedImage(u string, px int) string {
 	}
 	return sizePlaceholder.ReplaceAllLiteralString(u, strconv.Itoa(px))
 }
+
+// FullImage is the URL to fetch the picture at u with as large as its source
+// has it: u without the parameters its size goes in. A size in the path
+// cannot be left out, and is a large one.
+func FullImage(u string) string {
+	base, query, ok := strings.Cut(u, "?")
+	if ok {
+		query, fragment, _ := strings.Cut(query, "#")
+		var kept []string
+		for _, p := range strings.Split(query, "&") {
+			if !sizePlaceholder.MatchString(p) {
+				kept = append(kept, p)
+			}
+		}
+		u = base
+		if len(kept) > 0 {
+			u += "?" + strings.Join(kept, "&")
+		}
+		if fragment != "" {
+			u += "#" + fragment
+		}
+	}
+	return SizedImage(u, fullSize)
+}
+
+// fullSize is the size FullImage asks for where one must be said.
+const fullSize = 2000
 
 // placeholderSize is the size a picture whose URL says where its size goes
 // is fetched at where nothing asks for one.

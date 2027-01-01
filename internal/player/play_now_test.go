@@ -7,8 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/egoist/mygo/audio"
-
+	"github.com/nya-owo/cloudy/internal/audio"
 	"github.com/nya-owo/cloudy/internal/music"
 )
 
@@ -55,7 +54,7 @@ func TestPlayNowIntoAnEmptyQueue(t *testing.T) {
 		quietNavigation(t)
 		songURL = func(context.Context, int64, string) (*Stream, error) { return nil, context.DeadlineExceeded }
 		ch := make(chan func(), 1024)
-		p := &Player{Media: testMedia{}, post: func(fn func()) { ch <- fn }, at: -1, volume: 0, gain: 1}
+		p := &Player{Media: testMedia{}, PluginCover: noCover, post: func(fn func()) { ch <- fn }, at: -1, volume: 0, gain: 1}
 		t.Cleanup(p.stop)
 		p.PlayNow(music.Track{Source: "netease", ID: "7"})
 		settleRetries(ch)

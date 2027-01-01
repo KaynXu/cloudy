@@ -3,18 +3,20 @@
 package download
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nya-owo/cloudy/internal/music"
 	"github.com/nya-owo/cloudy/internal/store"
@@ -82,7 +84,8 @@ type Store struct {
 
 // Load returns the songs the index lists; a missing index is no songs.
 func (s Store) Load() ([]Item, error) {
-	b, err := os.ReadFile(store.Path(s.Path))
+	var b json.RawMessage
+	err := store.ReadJSON(store.Path(s.Path), &b)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -174,7 +177,7 @@ func (s Store) Save(items []Item) error {
 type Progress func(done, total int64)
 
 // client lets tests keep a download off the network.
-var client = &http.Client{Timeout: 2 * time.Hour}
+var client = &http.Client{Timeout: 2 * time.Hour, CheckRedirect: music.CheckRedirect}
 
 // File is a song just saved: where, at what quality, and how big.
 type File struct {
@@ -184,8 +187,8 @@ type File struct {
 }
 
 // Fetch downloads tr at level into dir, as src gives it, and returns what
-// was saved. A file that is not the audio it claims to be is thrown away
-// rather than kept.
+// was saved: an MP3, FLAC, Ogg Vorbis, WAV or M4A, whichever its bytes say
+// it is. Anything else is thrown away rather than kept.
 func Fetch(ctx context.Context, src music.Download, tr music.Track, level, dir string, progress Progress) (File, error) {
 	return fetch(ctx, src, tr, level, dir, Layout{}, progress)
 }
@@ -198,38 +201,20 @@ func fetch(ctx context.Context, src music.Download, tr music.Track, level, dir s
 		return File{}, fmt.Errorf("播客节目不能作为歌曲下载")
 	}
 	if src == nil {
-		return File{}, fmt.Errorf("这个音源不允许下载")
+		return File{}, fmt.Errorf("这首歌不允许下载")
 	}
-	st, err := src.Stream(ctx, tr.ID, level)
+	st, err := src.Stream(music.WithTracks(ctx, tr), tr.ID, level)
 	if err != nil {
 		return File{}, err
-	}
-	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(st.Type)), ".")
-	if ext == "" {
-		ext = extensionOf(st.URL)
-	}
-	if ext != "mp3" && ext != "flac" {
-		return File{}, fmt.Errorf("不支持的下载格式：%s", ext)
 	}
 	u, err := url.Parse(st.URL)
 	if err != nil || u.Scheme != "http" && u.Scheme != "https" {
 		return File{}, fmt.Errorf("下载地址不可用")
 	}
-	// Laid out as the listener chose, in folders of its artist or album
-	// perhaps (#83); as always, without a choice.
-	rel := FileName(tr, ext)
-	if l != (Layout{}) {
-		rel = l.RelPath(tr, ext)
-	}
-	dir = filepath.Join(dir, filepath.Dir(rel))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return File{}, err
 	}
-	path, err := uniquePath(dir, filepath.Base(rel), ext)
-	if err != nil {
-		return File{}, err
-	}
-	tmp, err := os.CreateTemp(dir, ".Cloudy-*.part")
+	tmp, err := os.CreateTemp(dir, partName)
 	if err != nil {
 		return File{}, err
 	}
@@ -241,72 +226,35 @@ func fetch(ctx context.Context, src music.Download, tr music.Track, level, dir s
 			os.Remove(tmpName)
 		}
 	}()
+	// CreateTemp's file is its owner's alone. A song is a file like any in
+	// the folder, which others and a media server read too. A drive that
+	// keeps no permissions refuses, and needs none.
+	tmp.Chmod(0o644)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, st.URL, nil)
+	done, err := receive(ctx, st, tmp, progress)
 	if err != nil {
 		return File{}, err
 	}
-	for k, v := range st.Headers {
-		req.Header.Set(k, v)
-	}
-	// The progress is of the file, not of a compressed stream of it.
-	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := client.Do(req)
+	// Named for what it is, which a source may have told wrong.
+	ext, err := formatOf(tmp)
 	if err != nil {
 		return File{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return File{}, fmt.Errorf("下载请求失败（%d）", resp.StatusCode)
-	}
-	total := resp.ContentLength
-	if total <= 0 {
-		total = st.Size
-	}
-	var done int64
-	last := time.Now()
-	buf := make([]byte, 64<<10)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, err := tmp.Write(buf[:n]); err != nil {
-				return File{}, err
-			}
-			done += int64(n)
-			if progress != nil && time.Since(last) >= 100*time.Millisecond {
-				progress(done, total)
-				last = time.Now()
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return File{}, readErr
-		}
-	}
-	if progress != nil {
-		progress(done, total)
-	}
-	if total > 0 && done != total {
-		return File{}, fmt.Errorf("下载不完整")
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return File{}, err
-	}
-	head := make([]byte, 12)
-	n, _ := io.ReadFull(tmp, head)
-	if !audioHead(head[:n], ext) {
-		return File{}, fmt.Errorf("下载的内容不是有效的音频")
 	}
 	if err := tmp.Close(); err != nil {
 		return File{}, err
 	}
-	if err := moveFile(tmpName, path); err != nil {
+	// Laid out as the listener chose, in folders of its artist or album
+	// perhaps (#83); as always, without a choice.
+	rel := FileName(tr, ext)
+	if l != (Layout{}) {
+		rel = l.RelPath(tr, ext)
+	}
+	path, err := place(tmpName, dir, rel, ext)
+	if err != nil {
 		return File{}, err
 	}
 	kept = true
-	return File{Path: path, Level: st.Quality, Size: done}, nil
+	return File{Path: path, Level: cmp.Or(st.Quality, level), Size: done}, nil
 }
 
 // FileName is what a song is called on disk: its artist, then its title, with
@@ -340,38 +288,67 @@ func LyricFileName(tr music.Track, part, ext string) string {
 // clean takes out the characters Windows, macOS and Linux refuse in a name,
 // and the control characters none of them want.
 func clean(name string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
-			return '-'
-		}
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, name)
+	return strings.Map(cleanRune, name)
 }
+
+// cleanRune is r in a file's name: '-' for what Windows refuses there, a
+// colon above all, which it takes for a stream hidden behind the file.
+func cleanRune(r rune) rune {
+	switch r {
+	case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+		return '-'
+	}
+	if r < 0x20 || r == 0x7f {
+		return -1
+	}
+	return r
+}
+
+// partName is the name, for os.CreateTemp, of a song's file in the download
+// folder while it is fetched.
+const partName = ".Cloudy-*.part"
+
+// DropParts deletes from dir, and the folders in it, where a song gets its
+// tags, what downloads cut short, as by a power cut, left there: files of
+// theirs nothing was written to since before.
+func DropParts(dir string, before time.Time) {
+	filepath.WalkDir(dir, func(path string, f fs.DirEntry, err error) error {
+		if err != nil || !f.Type().IsRegular() {
+			return nil // a folder that cannot be read holds none of ours
+		}
+		if ok, _ := filepath.Match(partName, f.Name()); !ok {
+			return nil
+		}
+		if info, err := f.Info(); err == nil && info.ModTime().Before(before) {
+			os.Remove(path)
+		}
+		return nil
+	})
+}
+
+// nameBytes is how long a name may be in UTF-8, of which a Chinese letter
+// takes three: Linux refuses more than 255 bytes, and the format, and the
+// " (2)" of a second song by that name, come after it. Windows counts
+// letters.
+var nameBytes = func() int {
+	if runtime.GOOS == "windows" {
+		return math.MaxInt
+	}
+	return 240
+}()
 
 // truncate keeps at most n runes, so a long title does not pass what a file
 // system takes.
 func truncate(name string, n int) string {
-	if utf8.RuneCountInString(name) <= n {
+	kept := []rune(name)
+	kept = kept[:min(n, len(kept))]
+	for len(string(kept)) > nameBytes {
+		kept = kept[:len(kept)-1]
+	}
+	if len(string(kept)) == len(name) {
 		return name
 	}
-	runes := []rune(name)
-	return strings.TrimRight(string(runes[:n]), " .")
-}
-
-func extensionOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "mp3"
-	}
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(u.Path)), ".")
-	if ext != "mp3" && ext != "flac" {
-		return "mp3"
-	}
-	return ext
+	return strings.TrimRight(string(kept), " .")
 }
 
 // uniquePath keeps a second song of the same name from writing over the
@@ -389,33 +366,19 @@ func uniquePath(dir, name, ext string) (string, error) {
 	}
 }
 
-// audioHead reports whether the first bytes are those of the format asked
-// for: an MP3 frame or its ID3 tag, or FLAC's mark.
-func audioHead(head []byte, ext string) bool {
-	switch ext {
-	case "flac":
-		return bytes.HasPrefix(head, []byte("fLaC"))
-	case "mp3":
-		if bytes.HasPrefix(head, []byte("ID3")) {
-			return true
-		}
-		return len(head) >= 2 && head[0] == 0xff && head[1]&0xe0 == 0xe0
-	}
-	return false
-}
-
 // moveFile puts a finished file where it belongs. Rename is the way; where
 // the file system or a sandbox refuses it, the bytes are copied instead, so
 // a download still lands.
 func moveFile(from, to string) error {
-	if err := os.Rename(from, to); err == nil {
+	// A virus scanner may hold a file just written for a moment.
+	if store.RenameRetrying(from, to) == nil {
 		return nil
 	}
 	in, err := os.Open(from)
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		in.Close()
 		return err
@@ -435,5 +398,6 @@ func moveFile(from, to string) error {
 		os.Remove(to)
 		return closeErr
 	}
-	return os.Remove(from)
+	os.Remove(from) // or DropParts does, later: the song is there
+	return nil
 }

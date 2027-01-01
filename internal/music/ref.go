@@ -31,9 +31,23 @@ func SourceLabel(id string) string {
 	return id
 }
 
+// WhyMissing, if set, says why the plugin of an installed source isn't
+// one, as the listener turned it off: "" for none installed.
+var WhyMissing func(id string) string
+
 // MissingSongSource explains why a restored song has no provider.
 func MissingSongSource(id string) string {
-	return "这首歌来自" + SourceLabel(id) + "，它的插件还没有安装"
+	return "这首歌来自" + SourceLabel(id) + "，" + MissingWhy(id)
+}
+
+// MissingWhy is why the source of id isn't there, after its name.
+func MissingWhy(id string) string {
+	if WhyMissing != nil {
+		if why := WhyMissing(id); why != "" {
+			return why
+		}
+	}
+	return "它的插件还没有安装"
 }
 
 // IsZero reports whether r names nothing.
@@ -171,6 +185,9 @@ var (
 	ErrUnsupported = errors.New("not supported by this source")
 	// ErrNoSource says the source a thing is of isn't installed, or is off.
 	ErrNoSource = errors.New("the source isn't installed")
+	// ErrRestarting is the ErrNoSource of a source whose plugin stopped as it
+	// was asked, to start again or as a newer one: asked anew, it may answer.
+	ErrRestarting = fmt.Errorf("%w: its plugin stopped", ErrNoSource)
 	// ErrWrongSource says a thing went to a source it isn't of.
 	ErrWrongSource = errors.New("not of this source")
 	// ErrInPlaylist says every track added is in the playlist already.

@@ -67,8 +67,12 @@ type Membership interface {
 
 // MemberPlan is a membership the listener has.
 type MemberPlan struct {
+	// ID is what a Quality's Needs names it by.
+	ID    string `json:"id,omitempty"`
 	Name  string `json:"name"`
 	Level int    `json:"level,omitempty"`
+	// Color is what its mark is filled with, #rrggbb.
+	Color string `json:"color,omitempty"`
 	// Expires is when, in Unix milliseconds; 0 for never.
 	Expires int64 `json:"expires,omitempty"`
 }
@@ -152,6 +156,10 @@ type Radio interface {
 	// HeartMode is more like song, of the playlist of liked songs,
 	// starting from start.
 	HeartMode(ctx context.Context, song, start, playlist string) ([]Track, error)
+	// Style is a few songs of a style and a language to roam, by the names
+	// docs/plugins.md has for them, either "" for any: different ones each
+	// time, or none. ErrUnsupported is a style the source can't tell.
+	Style(ctx context.Context, style, language string, limit int) ([]Track, error)
 }
 
 // Library is more of the listener's music than every source has.
