@@ -17,6 +17,14 @@ func (p *Player) retryLoad(skipped, direction int, err error) bool {
 		return false
 	}
 	wait, ok := retryWait(err, p.retries)
+	var bad *corruptStream
+	if errors.As(err, &bad) {
+		if len(p.avoid) >= 2 {
+			return false
+		}
+		p.avoid = append(p.avoid, bad.host)
+		wait, ok = 0, true
+	}
 	if !ok {
 		return false
 	}
@@ -46,9 +54,15 @@ func unplayable(err error) bool {
 	return errors.Is(err, music.ErrUnavailable) || errors.Is(err, music.ErrNoStream) || errors.As(err, &format)
 }
 
+// noSource reports whether err says that no source gives the song, rather
+// than that its plugin starts again.
+func noSource(err error) bool {
+	return errors.Is(err, music.ErrNoSource) && !errors.Is(err, music.ErrRestarting)
+}
+
 func retryWait(err error, retries int) (time.Duration, bool) {
 	var format *UnsupportedError
-	if errors.Is(err, context.Canceled) || errors.Is(err, music.ErrUnavailable) || errors.Is(err, music.ErrNoSource) || errors.As(err, &format) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, music.ErrUnavailable) || noSource(err) || errors.As(err, &format) {
 		return 0, false
 	}
 	var network net.Error

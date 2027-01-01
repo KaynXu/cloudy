@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,7 +203,7 @@ func TestStuck(t *testing.T) {
 	if _, err := p.Lyrics(ctx, "spin"); err != context.DeadlineExceeded {
 		t.Fatal(err)
 	}
-	if _, err := p.Search(t.Context(), "", music.SearchTracks, 1, 0); err != music.ErrNoSource {
+	if _, err := p.Search(t.Context(), "", music.SearchTracks, 1, 0); !errors.Is(err, music.ErrNoSource) {
 		t.Fatalf("hung VM: %v", err)
 	}
 	if _, err := p.Search(t.Context(), "", music.SearchTracks, 1, 0); err != nil {
@@ -311,7 +314,7 @@ func TestClose(t *testing.T) {
 	call := stream(p, t.Context(), "pending")
 	req := take(t, requests)
 	p.Close()
-	if err := take(t, call); err != music.ErrNoSource {
+	if err := take(t, call); !errors.Is(err, music.ErrNoSource) {
 		t.Fatal(err)
 	}
 	take(t, req.done)
@@ -350,7 +353,7 @@ func TestModule(t *testing.T) {
 		t.Fatal(a)
 	}
 	p.Close()
-	if _, err := p.Recent(t.Context()); err != music.ErrNoSource {
+	if _, err := p.Recent(t.Context()); !errors.Is(err, music.ErrNoSource) {
 		t.Fatal(err)
 	}
 }
@@ -383,7 +386,7 @@ func TestLoopStop(t *testing.T) {
 		} else {
 			v.loop.StopNoWait()
 		}
-		if err := take(t, call); err != music.ErrNoSource {
+		if err := take(t, call); !errors.Is(err, music.ErrNoSource) {
 			t.Fatal(err)
 		}
 		take(t, req.done)
@@ -527,7 +530,93 @@ func TestSignInReplacesPrompt(t *testing.T) {
 	}
 }
 
+// What an ended sign-in still says, not minding its signal, never shows as the
+// next one's: the listener would scan the code of the way they left.
+func TestSignInLatePrompt(t *testing.T) {
+	p := loadTest(t, `{"id":"late","cloudy":{"signInMethods":[{"id":"qq","label":"QQ"},{"id":"wechat","label":"微信"}]}}`, `
+ export async function signIn({method}){
+ host.signInPrompt({text:method+" asks"});
+ await new Promise(done=>setTimeout(done,method==="qq"?150:400));
+ host.signInPrompt({qr:method});
+ return {id:method};
+ }`)
+	first := make(chan string, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	go p.SignInWith(ctx, "qq", func(m music.SignInPrompt) { first <- m.Text })
+	if got := take(t, first); got != "qq asks" {
+		t.Fatal(got)
+	}
+	cancel()
+	var said []string
+	a, err := p.SignInWith(t.Context(), "wechat", func(m music.SignInPrompt) { said = append(said, m.Text+m.QR) })
+	if err != nil || a.ID != "wechat" || !slices.Equal(said, []string{"wechat asks", "wechat"}) {
+		t.Fatal(a, err, said)
+	}
+}
+
+// A sign-in left takes the page it showed with it.
+func TestSignInClosesWebPage(t *testing.T) {
+	shown, closed := make(chan bool, 1), make(chan bool, 1)
+	was := webSignIn
+	t.Cleanup(func() { webSignIn = was })
+	webSignIn = func(o WebSignIn) (string, error) {
+		shown <- true
+		<-o.Done
+		closed <- true
+		return "", errors.New("closed")
+	}
+	p := loadTest(t, `{"id":"web","permissions":{"network":["example.com"]}}`, `
+ export const signIn = () => host.webSignIn({url:"https://example.com/",cookiesOf:"https://example.com/",until:["a"]});`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go p.SignIn(ctx, func(music.SignInPrompt) {})
+	take(t, shown)
+	cancel()
+	take(t, closed)
+}
+
+// The ways to sign in are those a plugin names, the first until one is
+// picked; one that names none is told of none.
+func TestSignInMethods(t *testing.T) {
+	const script = `export function signIn(a){ return {id: "method" in a ? a.method : "none"}; }`
+	many := loadTest(t, `{"id":"many","cloudy":{"signInMethods":[{"id":"qq","label":"QQ"},{"id":""},{"id":"qq","label":"again"},
+		{"id":"wechat"},{"id":"phone","label":"手机号"},{"id":"mail","label":"邮箱"},{"id":"fifth","label":"多余"}]}}`, script)
+	want := []SignInMethod{{"qq", "QQ"}, {"wechat", "wechat"}, {"phone", "手机号"}, {"mail", "邮箱"}}
+	if got := many.SignInMethods(); !slices.Equal(got, want) {
+		t.Errorf("methods %v", got)
+	}
+	none := loadTest(t, `{"id":"none"}`, script)
+	for _, c := range []struct {
+		p            *Plugin
+		method, want string
+	}{{many, "", "qq"}, {many, "wechat", "wechat"}, {many, "gone", "qq"}, {none, "", "none"}, {none, "qq", "none"}} {
+		a, err := c.p.SignInWith(t.Context(), c.method, func(music.SignInPrompt) {})
+		if err != nil || a.ID != c.want {
+			t.Errorf("%s with %q: %v %v, want %s", c.p.manifest.ID, c.method, a, err, c.want)
+		}
+	}
+	if a, err := many.SignIn(t.Context(), func(music.SignInPrompt) {}); err != nil || a.ID != "qq" {
+		t.Error(a, err)
+	}
+}
+
 // A cancelled queued write cannot slip through when the first one releases its slot.
+// A plugin says which of its levels take a membership, and which the listener
+// has, by IDs and colors of its own; it need not take a cookie for that.
+func TestNeedsAndMemberships(t *testing.T) {
+	p := loadTest(t, `{"id":"members","cloudy":{"extensions":{"membership":1},"qualities":[{"id":"lo","label":"低"},
+		{"id":"hi","label":"高","needs":{"label":"绿钻","name":"豪华绿钻","color":"#31c27c","plans":["green"]}}]}}`,
+		`export const cloudy = {membership: {memberships: () => [{id: "green", name: "豪华绿钻", level: 7, color: "#31c27c"}]}};`)
+	qs := p.Info().Qualities
+	if want := (&music.Needs{Label: "绿钻", Name: "豪华绿钻", Color: "#31c27c", Plans: []string{"green"}}); qs[0].Needs != nil || !reflect.DeepEqual(qs[1].Needs, want) {
+		t.Errorf("levels %+v", qs)
+	}
+	got, err := p.Ext().Membership.Memberships(t.Context())
+	if want := []music.MemberPlan{{ID: "green", Name: "豪华绿钻", Level: 7, Color: "#31c27c"}}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("memberships %+v, %v", got, err)
+	}
+}
+
 func TestQueuedWrite(t *testing.T) {
 	p, requests := server(t)
 	done := make(chan error, 1)
@@ -612,5 +701,158 @@ func TestNoCopyrightError(t *testing.T) {
 	err := asError("noCopyright", "license expired")
 	if !errors.Is(err, music.ErrNoCopyright) || !errors.Is(err, music.ErrUnavailable) || music.Reason(err) != "license expired" || errors.Is(asError("unavailable", "VIP"), music.ErrNoCopyright) {
 		t.Fatal(err)
+	}
+}
+
+// What a plugin answers names pages and pictures of the web alone: a file of
+// this machine, or of another on its network, is dropped wherever it is.
+func TestAnswersNameOnlyTheWeb(t *testing.T) {
+	const script = `
+ const bad = ["C:/Windows/win.ini", "file:///C:/x.png", "\\\\nas\\share\\x.png", "/etc/passwd", "ms-settings:display", "https:", "javascript:1"];
+ const track = (url) => ({id:"1", name:"x", url, album:{id:"2", imageUrl:url, url}, artists:[{id:"3", imageUrl:url}]});
+ export const playlist = ({id}) => ({id, name:"x", imageUrl:id, url:id, tracks:[track(id)]});
+ export const account = () => ({id:"1", name:"x", imageUrl:bad[0]});
+ export const suggest = () => bad;
+ export async function signIn() { host.signInPrompt({text:"x", avatar:bad[2]}); return {id:"1"}; }`
+	p := loadTest(t, `{"id":"files","settings":[{"key":"a","link":"file:///C:/x.exe"},{"key":"b","link":"https://example.com/key"}]}`, script)
+	addresses := func(pl *music.Playlist) []string {
+		tr := pl.Tracks[0]
+		return []string{pl.ImageURL, pl.URL, tr.URL, tr.Album.ImageURL, tr.Album.URL, tr.Artists[0].ImageURL}
+	}
+	bad, err := p.Suggest(t.Context(), "")
+	if err != nil || len(bad) != 7 || bad[2] != `\\nas\share\x.png` {
+		t.Fatal(bad, err)
+	}
+	for _, address := range bad {
+		pl, err := p.Playlist(t.Context(), address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(addresses(pl), ""); got != "" {
+			t.Errorf("%s: %q", address, got)
+		}
+	}
+	for address, want := range map[string]string{
+		"https://p1.example.com/x.jpg?param={size}y{size}": "https://p1.example.com/x.jpg?param={size}y{size}",
+		"http://127.0.0.1:4040/cover?id=1":                 "http://127.0.0.1:4040/cover?id=1",
+		"//p1.example.com/x.jpg":                           "https://p1.example.com/x.jpg",
+	} {
+		pl, err := p.Playlist(t.Context(), address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range addresses(pl) {
+			if got != want {
+				t.Errorf("%s, address %d: %q", address, i, got)
+			}
+		}
+	}
+	if a, err := p.Account(t.Context()); err != nil || a.ImageURL != "" {
+		t.Errorf("account %+v, %v", a, err)
+	}
+	var avatar = "none shown"
+	if _, err := p.SignIn(t.Context(), func(m music.SignInPrompt) { avatar = m.Avatar }); err != nil || avatar != "" {
+		t.Errorf("avatar %q, %v", avatar, err)
+	}
+	if s := p.manifest.Settings; s[0].Link != "" || s[1].Link != "https://example.com/key" {
+		t.Errorf("settings %+v", s)
+	}
+}
+
+// A sign-in left lets go of the port it waited at for the browser, for the
+// next one; so does a plugin that is closed.
+func TestSignInLeftFreesItsPort(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	p := loadTest(t, `{"id":"redirect","permissions":{"network":["example.com"]}}`, fmt.Sprintf(`
+ export async function signIn() {
+  const back = host.waitForRedirect({port:%d, path:"/cb"});
+  host.signInPrompt({text:"waits"});
+  return {id: (await back).code};
+ }`, port))
+	listens := func() bool {
+		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	}
+	until := func(what string, want bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); listens() != want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: the port listens: %v", what, !want)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	first := make(chan error, 1)
+	go func() {
+		_, err := p.SignIn(ctx, func(music.SignInPrompt) {})
+		first <- err
+	}()
+	until("signing in", true)
+	cancel()
+	if err := take(t, first); err == nil {
+		t.Error("signed in")
+	}
+	// At once again, and through.
+	second := make(chan string, 1)
+	go func() {
+		a, err := p.SignIn(t.Context(), func(music.SignInPrompt) {})
+		if err != nil {
+			second <- err.Error()
+			return
+		}
+		second <- a.ID
+	}()
+	until("signing in again", true)
+	for {
+		res, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/cb?code=me", port))
+		if err == nil {
+			res.Body.Close()
+			break
+		}
+	}
+	if got := take(t, second); got != "me" {
+		t.Errorf("the second sign-in: %s", got)
+	}
+	go p.SignIn(t.Context(), func(music.SignInPrompt) {})
+	until("a third time", true)
+	p.Close()
+	until("the plugin closed", false)
+}
+
+// A song already in the playlist is told apart from adding that failed. The
+// NetEase plugin says so in words alone, which came as an unknown error (#963).
+func TestSongInPlaylist(t *testing.T) {
+	dir, data := write(t, `{"id":"p"}`, `export function addToPlaylist({id}) {
+		if (id === "code") throw {code: "inPlaylist", message: ""};
+		throw Error(host.t(id === "words" ? "This song is already in the playlist" : "Playlist name cannot be empty"));
+	}`)
+	if err := os.Mkdir(filepath.Join(dir, "locales"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "locales", "zh-CN.json"), []byte(`{"This song is already in the playlist": "歌曲已在歌单中"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, language := range []string{"zh-CN", "en"} {
+		p, err := Load(dir, data, Host{Language: func() string { return language }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"code", "words"} {
+			if err := p.AddToPlaylist(t.Context(), id, []string{"1"}); !errors.Is(err, music.ErrInPlaylist) {
+				t.Errorf("%s, %s: %v", language, id, err)
+			}
+		}
+		if err := p.AddToPlaylist(t.Context(), "other", []string{"1"}); err == nil || errors.Is(err, music.ErrInPlaylist) {
+			t.Errorf("%s, another error: %v", language, err)
+		}
+		p.Close()
 	}
 }

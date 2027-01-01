@@ -7,12 +7,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 
 	"github.com/nya-owo/cloudy/internal/music"
+	"github.com/nya-owo/cloudy/internal/store"
 )
 
 // Tags are what a downloaded song's file says of it, so that it shows as
@@ -49,7 +51,7 @@ func WriteTags(path string, t Tags) error {
 		return err
 	}
 	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".mp3" && ext != ".flac" {
+	if !Taggable(path) {
 		return errors.New("download: not an MP3 or a FLAC")
 	}
 	head, err := headOf(f, info.Size(), ext == ".flac")
@@ -64,12 +66,16 @@ func WriteTags(path string, t Tags) error {
 	} else if out, err = tagFLAC(head, t); err != nil {
 		return err
 	}
-	tmp := path + ".tagging"
-	w, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	// Named as a download under way is: DropParts takes away one the power
+	// was cut on.
+	w, err := os.CreateTemp(filepath.Dir(path), partName)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(out)
+	tmp := w.Name()
+	if err = w.Chmod(info.Mode().Perm()); err == nil || runtime.GOOS == "windows" {
+		_, err = w.Write(out)
+	}
 	if err == nil {
 		_, err = io.Copy(w, io.NewSectionReader(f, int64(len(head)), info.Size()-int64(len(head))))
 	}
@@ -78,7 +84,7 @@ func WriteTags(path string, t Tags) error {
 	}
 	f.Close()
 	if err == nil {
-		err = os.Rename(tmp, path)
+		err = store.RenameRetrying(tmp, path)
 	}
 	if err != nil {
 		os.Remove(tmp)
@@ -99,10 +105,7 @@ func headOf(r io.ReaderAt, size int64, flac bool) ([]byte, error) {
 	}
 	var end int64
 	if h, err := at(0, 10); err == nil && string(h[:3]) == "ID3" {
-		end = 10 + (int64(h[6]&0x7f)<<21 | int64(h[7]&0x7f)<<14 | int64(h[8]&0x7f)<<7 | int64(h[9]&0x7f))
-		if h[5]&0x10 != 0 {
-			end += 10 // a footer
-		}
+		end = id3Size(h)
 	}
 	if flac {
 		mark, err := at(end, 4)

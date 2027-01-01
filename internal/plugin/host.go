@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moejs"
-	"github.com/MoeForge/moejs/webapi"
 
 	"github.com/nya-owo/cloudy/internal/music"
 )
@@ -39,11 +38,15 @@ func SetOpenURL(open func(string) error) { openURL = open }
 // WebSignIn is a sign-in on a page the app shows, in a window of its own, as
 // host.webSignIn asks for one: what a plugin has nothing else to sign in with,
 // as a service's website is the only way in. The page is apart from every
-// other, the listener's browser too, and forgotten after.
+// other, the listener's browser too, and forgotten after, so each sign-in
+// starts with nobody signed in.
 type WebSignIn struct {
 	// Plugin and Name are the plugin's ID and its name, for the window.
 	Plugin string `json:"-"`
 	Name   string `json:"-"`
+	// Done is closed as the sign-in the page is for ends, and the page with
+	// it. It is nil outside of signIn.
+	Done <-chan struct{} `json:"-"`
 	// URL is the page to sign in on.
 	URL string `json:"url"`
 	// CookiesOf is where the cookies are for: those a request to this
@@ -115,7 +118,7 @@ func (p *Plugin) installHost(v *vm) error {
 		"openURL": v.native(func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			address := moejs.Arg(args, 0).String()
 			// Only pages: a plugin can't have the system open just anything.
-			if u, err := url.Parse(address); err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+			if address == "" || webAddress(address) != address {
 				return moejs.Undefined(), fmt.Errorf("not a web address: %s", address)
 			}
 			return moejs.Undefined(), openURL(address)
@@ -125,6 +128,7 @@ func (p *Plugin) installHost(v *vm) error {
 			if err := v.rt.ToGoInto(moejs.Arg(args, 0), &prompt); err != nil {
 				return moejs.Undefined(), err
 			}
+			prompt.Avatar = webAddress(prompt.Avatar)
 			if token := v.prompt; token != nil && token.show != nil {
 				token.show(prompt)
 			}
@@ -220,9 +224,13 @@ func (p *Plugin) waitForRedirect(v *vm) native {
 		if wait <= 0 {
 			wait = signInTimeout
 		}
+		var left <-chan struct{} // the sign-in, if it is one's
+		if v.prompt != nil {
+			left = v.prompt.done
+		}
 		promise, settle := v.loop.NewPromise()
 		go func() {
-			query, err := awaitRedirect(o.Port, o.Path, o.Page, wait)
+			query, err := awaitRedirect(o.Port, o.Path, o.Page, wait, left, v.stopped)
 			settle(func(rt *moejs.Runtime) (moejs.Value, error) {
 				if err != nil {
 					return moejs.Undefined(), err
@@ -234,8 +242,15 @@ func (p *Plugin) waitForRedirect(v *vm) native {
 	}
 }
 
-func awaitRedirect(port int, path, page string, wait time.Duration) (map[string]any, error) {
+// awaitRedirect waits for the redirect no longer than wait, nor once left or
+// stopped is closed: the port is then free for the next sign-in.
+func awaitRedirect(port int, path, page string, wait time.Duration, left, stopped <-chan struct{}) (map[string]any, error) {
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	for tries := 0; err != nil && tries < 10; tries++ {
+		// The sign-in just left may be letting it go.
+		time.Sleep(50 * time.Millisecond)
+		l, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +282,10 @@ func awaitRedirect(port int, path, page string, wait time.Duration) (map[string]
 		return q, nil
 	case <-time.After(wait):
 		return nil, errors.New("timed out waiting for the sign-in to come back")
+	case <-left:
+	case <-stopped:
 	}
+	return nil, errors.New("the sign-in was left")
 }
 
 // webSignIn has the app show a sign-in page, and answers {cookie}: the Cookie
@@ -283,6 +301,9 @@ func (p *Plugin) webSignIn(v *vm) native {
 			return moejs.Undefined(), err
 		}
 		o.Plugin, o.Name = p.manifest.ID, p.manifest.Name
+		if v.prompt != nil {
+			o.Done = v.prompt.done
+		}
 		promise, settle := v.loop.NewPromise()
 		go func() {
 			cookie, err := webSignIn(o)
@@ -298,8 +319,7 @@ func (p *Plugin) webSignIn(v *vm) native {
 }
 
 func (p *Plugin) checkWebSignIn(o WebSignIn) error {
-	network := p.manifest.Permissions.Network
-	if len(network) == 0 {
+	if len(p.manifest.Permissions.Network) == 0 {
 		return errors.New("webSignIn needs the network permission")
 	}
 	if u, err := url.Parse(o.URL); err != nil || u.Scheme != "https" || u.Host == "" {
@@ -309,7 +329,7 @@ func (p *Plugin) checkWebSignIn(o WebSignIn) error {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return fmt.Errorf("cookiesOf isn't a secure web address: %s", o.CookiesOf)
 	}
-	if err := webapi.AllowHosts(network...)(&http.Request{URL: u}); err != nil {
+	if err := p.allow()(&http.Request{URL: u}); err != nil {
 		return fmt.Errorf("the plugin can't reach %s, so it can't have its cookies", u.Hostname())
 	}
 	if len(o.Until) == 0 {

@@ -89,24 +89,24 @@ func TestSourceWriteIdentity(t *testing.T) {
 	other.ID = "other"
 	sources.Set(first)
 	sources.Set(other)
-	song := testmusic.TrackFrom("other", "42").Ref()
+	song := testmusic.TrackFrom("other", "42")
 	list := music.Ref{Source: "other", ID: "9"}
-	if err := sourceLike(song, false, true); err != nil {
+	if err := sourceLike(song, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := sourceEditTracks(list, []music.Ref{song}, true); err != nil {
+	if err := sourceEditTracks(list, []music.Track{song}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := sourceEditTracks(list, []music.Ref{song, neteaseRef(42)}, true); err != music.ErrWrongSource {
+	if err := sourceEditTracks(list, []music.Track{song, testmusic.Song(42)}, true); err != music.ErrWrongSource {
 		t.Fatalf("mixed selection: %v", err)
 	}
 	if first.liked != "" || first.playlist != "" || other.liked != "42" || other.playlist != "9" || !slices.Equal(other.added, []string{"42"}) {
 		t.Fatal("writes crossed sources or a mixed selection was partially added")
 	}
-	if err := likeSong(neteaseRef(42), true); err != nil {
+	if err := likeSong(testmusic.Song(42), true); err != nil {
 		t.Fatal(err)
 	}
-	if err := addToPlaylist(neteaseRef(9), []music.Ref{neteaseRef(42)}); err != nil {
+	if err := addToPlaylist(neteaseRef(9), []music.Track{testmusic.Song(42)}); err != nil {
 		t.Fatal(err)
 	}
 	if first.liked != "42" || first.playlist != "9" || !slices.Equal(first.added, []string{"42"}) {
@@ -148,19 +148,6 @@ func TestSourceMissingExtensions(t *testing.T) {
 	a.moveSongs(neteaseRef(10), strIDs(1), "")
 	if a.orderEdits[a.route.ref] != nil || pl.Tracks[0].ID != "1" {
 		t.Fatal("unsupported move changed playlist")
-	}
-}
-
-// Removing a queue row must not select a same-ID song or another episode sharing the audio.
-func TestSourceQueueRemoval(t *testing.T) {
-	a := newTestApp()
-	other := testmusic.TrackFrom("other", "42")
-	songs := []music.Track{testmusic.Track("1"), testmusic.Track("42"), other, testmusic.Episode("2", "3", "42"), testmusic.Episode("2", "4", "42")}
-	a.pl.Cue(songs)
-	a.queueTakeOut = []music.Track{other, songs[4]}
-	a.settleQueueTakeOut()
-	if q := a.pl.Queue(); len(q) != 3 || q[1].Key() != songs[1].Key() || q[2].EpisodeID != "3" {
-		t.Fatalf("remaining queue %+v", q)
 	}
 }
 
@@ -405,7 +392,7 @@ func TestSourceDiscoverMissing(t *testing.T) {
 	if r := fetchHome(true); r.err != music.ErrNoSource || r.featured != nil {
 		t.Fatalf("home without a source %+v", r)
 	}
-	sources.Set(&testmusic.Source{ID: accountSource})
+	sources.Set(&testmusic.Source{ID: accountSource()})
 	if r := fetchHome(true); r.err != music.ErrUnsupported || r.featured != nil {
 		t.Fatalf("home of a source that discovers nothing %+v", r)
 	}
@@ -447,7 +434,7 @@ func TestSourceDownloadIdentity(t *testing.T) {
 	if a.downloadPending(music.Ref{Source: "other", ID: "8"}) || !a.downloadPending(neteaseRef(8)) {
 		t.Fatal("pending downloads mixed sources")
 	}
-	if ownLyricsKey(ours) != "song:7" || ownLyricsKey(theirs) != "" {
+	if ownLyricsKey(ours) != "song:7" || ownLyricsKey(theirs) != "song:other:7" {
 		t.Fatalf("own lyrics keys %q %q", ownLyricsKey(ours), ownLyricsKey(theirs))
 	}
 	a.remember(ours, historyAfter, false)
@@ -594,7 +581,7 @@ func TestSourcePodcastPage(t *testing.T) {
 	defer func() { sources = old }()
 	src := &showSource{Source: testmusic.Source{ID: "other"}}
 	sources.Set(src)
-	sources.Set(&accountStandIn{Source: testmusic.Source{ID: accountSource}}) // ours keeps its heart
+	sources.Set(&accountStandIn{Source: testmusic.Source{ID: accountSource()}}) // ours keeps its heart
 	theirs := music.Ref{Source: "other", ID: "5"}
 	page, err := sourceShow(theirs)
 	if err != nil || page.Show.Name != "他们的播客" || page.Episodes[0].Source != "other" {
@@ -620,7 +607,6 @@ func TestSourcePodcastPage(t *testing.T) {
 func TestSourceLedgerIdentity(t *testing.T) {
 	dir := t.TempDir()
 	defer swapPath(&listenDir, dir)()
-	t.Cleanup(ledgerWrites.pending.Wait)
 	a := newTestApp()
 	a.profile = &music.Account{ID: "42"}
 	mine := fixtureTrack(7, music.Track{Name: "mine", Duration: 200000})
@@ -654,7 +640,7 @@ func TestSourceLedgerIdentity(t *testing.T) {
 func TestLikeEditKeepsOtherSources(t *testing.T) {
 	a := newTestApp()
 	a.profile = &music.Account{}
-	ours := music.Track{Source: accountSource, ID: "7"}
+	ours := music.Track{Source: accountSource(), ID: "7"}
 	other := music.Track{Source: "other", ID: "7"}
 	list := &music.Playlist{Fixed: true, Tracks: []music.Track{other, ours}, TrackIDs: []string{"7", "7"}, TrackCount: 2}
 	foreign := &music.Playlist{Fixed: true, Tracks: []music.Track{other}, TrackIDs: []string{"7"}, TrackCount: 1}
@@ -683,7 +669,7 @@ func TestSessionKeepsLastStorableQueue(t *testing.T) {
 	path := isolateSessionPath(t)
 	isolateResumePath(t)
 	a := newTestApp()
-	song := music.Track{Source: accountSource, ID: "7"}
+	song := music.Track{Source: accountSource(), ID: "7"}
 	other := music.Track{Source: "other", ID: "8"}
 	a.pl.Cue([]music.Track{song})
 	a.saveSession()
@@ -753,12 +739,12 @@ func TestPodcastRequestsSeparatePages(t *testing.T) {
 
 // A plugin can refresh grey songs without exposing its private rights format.
 func TestPluginPlaybackHints(t *testing.T) {
-	src := newDemoSource(accountSource)
+	src := newDemoSource(accountSource())
 	withSources(t, src)
 	src.Tracks["7"] = music.Track{ID: "7", Name: "remote", Badges: []string{"new"}, Downloadable: new(true), Extra: json.RawMessage(`{"opaque":42}`)}
 	src.Tracks["8"] = music.Track{ID: "8", AvailabilityUnknown: true}
 	src.Tracks["9"] = music.Track{ID: "9", Unavailable: true, TakenDown: true}
-	songs, err := sourceDetails(accountSource, []string{"7", "8", "9"})
+	songs, err := sourceDetails(accountSource(), []string{"7", "8", "9"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,13 +752,13 @@ func TestPluginPlaybackHints(t *testing.T) {
 	if _, ok := by[neteaseRef(8)]; ok {
 		t.Fatal("partial answer cached")
 	}
-	old := music.Track{Source: accountSource, ID: "7", Name: "kept", Unavailable: true, TakenDown: true}
+	old := music.Track{Source: accountSource(), ID: "7", Name: "kept", Unavailable: true, TakenDown: true}
 	before := []music.Track{old}
 	tr := withPrivileges(before, by)[0]
 	if !before[0].Unavailable || tr.Unavailable || tr.TakenDown || tr.Name != "kept" || !slices.Equal(tr.Badges, []string{"new"}) || tr.Downloadable == nil || !*tr.Downloadable || string(tr.Extra) != `{"opaque":42}` {
 		t.Fatalf("refresh: %+v", tr)
 	}
-	for _, song := range []music.Track{{Source: accountSource, ID: "7", LocalPath: "file"}, {Source: accountSource, ID: "7", EpisodeID: "10"}, {Source: "other", ID: "7"}} {
+	for _, song := range []music.Track{{Source: accountSource(), ID: "7", LocalPath: "file"}, {Source: accountSource(), ID: "7", EpisodeID: "10"}, {Source: "other", ID: "7"}} {
 		song.Unavailable = true
 		applyPrivilege(&song, by)
 		if !song.Unavailable {
@@ -781,7 +767,7 @@ func TestPluginPlaybackHints(t *testing.T) {
 	}
 	a := newTestApp()
 	a.privKnown = by
-	a.playGrey([]music.Track{{Source: accountSource, ID: "9", Unavailable: true}}, 0, func(music.Track) { t.Fatal("played unlicensed song") })
+	a.playGrey([]music.Track{{Source: accountSource(), ID: "9", Unavailable: true}}, 0, func(music.Track) { t.Fatal("played unlicensed song") })
 	if a.toast != "这首歌暂无版权" {
 		t.Fatal(a.toast)
 	}

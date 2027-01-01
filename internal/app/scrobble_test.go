@@ -180,7 +180,8 @@ func TestScrobbleNCBLStarts(t *testing.T) {
 // plays being dropped within a day.
 func TestScrobbleToldOnlyAsDesktopClient(t *testing.T) {
 	old := scrobbleEnd
-	scrobbleEnd = func(music.ScrobblePlay, int, bool) error { return nil }
+	told := make(chan struct{})
+	scrobbleEnd = func(music.ScrobblePlay, int, bool) error { close(told); return nil }
 	defer func() { scrobbleEnd = old }()
 	scrobbleSource(t, true)
 	a := newTestApp()
@@ -189,11 +190,12 @@ func TestScrobbleToldOnlyAsDesktopClient(t *testing.T) {
 	if a.listened(fixtureTrack(7, music.Track{Duration: 200000}), time.Minute, false) {
 		t.Fatal("a web log play counted as told")
 	}
+	<-told // it goes in the background: past the test, it would find the real scrobbleEnd
 }
 
 // A plugin's paired logs go as the plugin says, whatever came before.
 func TestScrobbleUsesSourceMode(t *testing.T) {
-	src := newDemoSource(accountSource)
+	src := newDemoSource(accountSource())
 	withSources(t, src)
 	if pairedScrobble() {
 		t.Fatal("reported a missing extension")
@@ -211,7 +213,7 @@ func TestScrobbleUsesSourceMode(t *testing.T) {
 // scrobbleSource stands in for the account's source, taking plays as the
 // web log (end only) or as the desktop client (paired).
 func scrobbleSource(t *testing.T, endOnly bool) {
-	src := newDemoSource(accountSource)
+	src := newDemoSource(accountSource())
 	src.ext.Scrobble = struct{ music.Scrobble }{}
 	src.ext.ScrobbleEndOnly = endOnly
 	withSources(t, src)
