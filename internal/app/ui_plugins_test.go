@@ -11,24 +11,34 @@ import (
 
 // Retrying a plugin install can return the very same error. Show it once per attempt.
 func TestPluginRetryFeedback(t *testing.T) {
+	runsVersion(t, "1.5.5-preview.6") // a release says nothing of plugins
 	a := newTestApp()
 	a.plugins.installed = map[string]*plugin.Plugin{}
-	tt := ui.NewTester(a.pluginDialogs, 1000, 700)
+	var l *live
+	tt := ui.NewTester(func() {
+		l = here()
+		a.pluginDialogs()
+	}, 1000, 700)
+	frame := func() {
+		l.changed()
+		tt.Frame()
+	}
 	synctest.Test(t, func(t *testing.T) {
 		for attempt := 1; attempt <= 2; attempt++ {
 			err := a.preparePlugin("", func(string) (*plugin.Pending, error) { return nil, plugin.ErrNoRepo })
 			if err != nil {
 				t.Fatal(err)
 			}
+			frame()
 			synctest.Wait()
 			// Without a window the posted callback is dropped. Supply its result.
 			a.plugins.busy, a.plugins.err = false, plugin.ErrNoRepo
-			tt.Frame()
+			frame()
 			if a.toast == "" {
 				t.Fatalf("no error shown for attempt %d", attempt)
 			}
 			a.toast = ""
-			tt.Frame()
+			frame()
 			if a.toast != "" {
 				t.Fatal("another frame repeated the error")
 			}
