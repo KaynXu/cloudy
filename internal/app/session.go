@@ -174,11 +174,11 @@ var sessionAfter = func(d time.Duration, fn func()) {
 	time.AfterFunc(d, func() { mygo.RunOnMain(fn) })
 }
 
-// restoreSession picks up playback where it was left, paused, once the
-// listener's session is back: the songs they may play depend on it. What
-// they play by then plays on: a song opened with Cloudy with the queue kept
-// around it, as one opened later has (playDropped), and a queue of their
-// choice in place of the one kept.
+// restoreSession picks up playback where it was left, paused unless it is
+// to play on (PlayOnStart), once the listener's session is back: the songs
+// they may play depend on it. What they play by then stays as it is: a song
+// opened with Cloudy with the queue kept around it, as one opened later has
+// (playDropped), and a queue of their choice in place of the one kept.
 func (a *app) restoreSession() {
 	if a.restored {
 		return
@@ -221,7 +221,8 @@ func (a *app) restoreSession() {
 		}
 	}
 	a.savedSession = string(b)
-	if a.pl.Current() != nil {
+	opened := a.pl.Current() != nil
+	if opened {
 		if s.Radio != "" || a.openedGen != a.pl.RadioGeneration() || !a.pl.RestoreAround(s) {
 			return
 		}
@@ -239,5 +240,8 @@ func (a *app) restoreSession() {
 	a.recheckQueue(true)
 	if s.Radio != "" && a.pl.Current() != nil {
 		a.pl.AttachRadio(s.Radio, a.radioFeed(s.Radio))
+	}
+	if a.settings.PlayOnStart && !opened {
+		a.pl.SetPlaying(true)
 	}
 }
